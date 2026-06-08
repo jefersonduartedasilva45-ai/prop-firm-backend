@@ -6,37 +6,66 @@ Stack: Python 3.11 · FastAPI · PostgreSQL (asyncpg) · Anthropic Claude API
 """
 
 import os
+import logging
+import secrets
 import asyncpg
 import anthropic
-from fastapi import FastAPI, BackgroundTasks, HTTPException, Depends
+from fastapi import FastAPI, BackgroundTasks, HTTPException, Depends, Security
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, EmailStr
+from fastapi.security import APIKeyHeader
+from pydantic import BaseModel, EmailStr, Field
 from typing import Optional
 from datetime import datetime, date
 from enum import Enum
 import json
 import re
 
+logger = logging.getLogger(__name__)
+
 # ---------------------------------------------------------------------------
 # App & config
 # ---------------------------------------------------------------------------
+
+ENV = os.getenv("ENV", "production")
 
 app = FastAPI(
     title="PropDesk OS — API",
     description="SaaS interno para gestão de Prop Firm",
     version="1.0.0",
+    docs_url="/docs" if ENV == "development" else None,
+    redoc_url="/redoc" if ENV == "development" else None,
 )
+
+_allowed_origins = ["http://localhost:3000"]
+_frontend_url = os.getenv("FRONTEND_URL", "")
+if _frontend_url:
+    _allowed_origins.append(_frontend_url)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", os.getenv("FRONTEND_URL", "")],
+    allow_origins=_allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
 
 AI_CLIENT = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-DB_URL = os.environ["DATABASE_URL"]  # postgresql+asyncpg://user:pass@host/db
+DB_URL = os.environ["DATABASE_URL"]
+API_KEY = os.environ["API_KEY"]
+
+# ---------------------------------------------------------------------------
+# Authentication
+# ---------------------------------------------------------------------------
+
+_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+async def verify_api_key(
+    api_key: Optional[str] = Security(_api_key_header),
+) -> str:
+    if not api_key or not secrets.compare_digest(api_key, API_KEY):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    return api_key
 
 # ---------------------------------------------------------------------------
 # Enums & Schemas
@@ -65,10 +94,10 @@ class TaskPriority(str, Enum):
     LOW      = "low"
 
 class InboundEmail(BaseModel):
-    message_id: str
+    message_id: str = Field(..., max_length=500)
     sender: EmailStr
-    subject: str
-    body: str
+    subject: str = Field(..., max_length=1000)
+    body: str = Field(..., max_length=50000)
     received_at: datetime
 
 class EmailAnalysisResult(BaseModel):
@@ -85,15 +114,15 @@ class EmailAnalysisResult(BaseModel):
 
 class ApproveEmailRequest(BaseModel):
     email_id: int
-    final_reply: str                  # pode ser editado pelo gestor
-    approved_by: str
+    final_reply: str = Field(..., max_length=50000)
+    approved_by: str = Field(..., max_length=200)
 
 class TaskCreate(BaseModel):
-    title: str
-    description: str
+    title: str = Field(..., max_length=200)
+    description: str = Field(..., max_length=5000)
     priority: TaskPriority
     due_date: date
-    category: str
+    category: str = Field(..., max_length=40)
     trader_id: Optional[str] = None
 
 # ---------------------------------------------------------------------------
@@ -225,6 +254,7 @@ async def process_inbound_email(
     email: InboundEmail,
     background_tasks: BackgroundTasks,
     db: asyncpg.Connection = Depends(get_db),
+    _key: str = Depends(verify_api_key),
 ):
     """
     Webhook principal. Recebe e-mail bruto (via Gmail Push / Outlook webhook),
@@ -270,7 +300,8 @@ async def process_inbound_email(
     try:
         analysis = EmailAnalysisResult(**json.loads(raw_json))
     except (json.JSONDecodeError, ValueError) as e:
-        raise HTTPException(status_code=422, detail=f"IA retornou JSON inválido: {e}")
+        logger.error("AI returned invalid JSON: %s", e)
+        raise HTTPException(status_code=422, detail="AI returned an unparseable response")
 
     # 3) Persistir e-mail + análise no banco
     email_id = await db.fetchval(
@@ -350,6 +381,7 @@ async def approve_and_send(
     payload: ApproveEmailRequest,
     background_tasks: BackgroundTasks,
     db: asyncpg.Connection = Depends(get_db),
+    _key: str = Depends(verify_api_key),
 ):
     """Gestor aprova (ou edita) o rascunho da IA e dispara o envio."""
     row = await db.fetchrow(
@@ -390,7 +422,10 @@ async def approve_and_send(
 # ---------------------------------------------------------------------------
 
 @app.get("/api/v1/dashboard/alerts")
-async def get_daily_alerts(db: asyncpg.Connection = Depends(get_db)):
+async def get_daily_alerts(
+    db: asyncpg.Connection = Depends(get_db),
+    _key: str = Depends(verify_api_key),
+):
     """Retorna alertas críticos para o painel matinal do gestor."""
     today = date.today()
 
@@ -455,7 +490,10 @@ async def get_daily_alerts(db: asyncpg.Connection = Depends(get_db)):
 # ---------------------------------------------------------------------------
 
 @app.get("/api/v1/tasks/week")
-async def get_weekly_tasks(db: asyncpg.Connection = Depends(get_db)):
+async def get_weekly_tasks(
+    db: asyncpg.Connection = Depends(get_db),
+    _key: str = Depends(verify_api_key),
+):
     """Retorna tarefas da semana com ordenação por calendário de mercado."""
     tasks = await db.fetch(
         """
@@ -485,7 +523,10 @@ async def get_weekly_tasks(db: asyncpg.Connection = Depends(get_db)):
 # ---------------------------------------------------------------------------
 
 @app.get("/api/v1/emails/queue")
-async def get_email_queue(db: asyncpg.Connection = Depends(get_db)):
+async def get_email_queue(
+    db: asyncpg.Connection = Depends(get_db),
+    _key: str = Depends(verify_api_key),
+):
     """E-mails pendentes de aprovação humana, ordenados por urgência."""
     rows = await db.fetch(
         """
@@ -530,7 +571,7 @@ async def send_auto_reply(recipient: str, subject: str, body: str, email_id: int
     from_addr = os.getenv("FROM_ADDRESS", smtp_user)
 
     if not smtp_user:
-        print(f"[MOCK] Enviaria e-mail para {recipient}: {subject}")
+        logger.info("[MOCK] Would send email to %s (subject omitted)", recipient)
         return
 
     msg = MIMEText(body, "html", "utf-8")
@@ -558,4 +599,10 @@ async def send_auto_reply(recipient: str, subject: str, body: str, email_id: int
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("backend_email_ai:app", host="0.0.0.0", port=8000, reload=True)
+
+    uvicorn.run(
+        "backend_email_ai:app",
+        host="127.0.0.1" if ENV == "development" else "0.0.0.0",
+        port=int(os.getenv("PORT", "8000")),
+        reload=(ENV == "development"),
+    )
