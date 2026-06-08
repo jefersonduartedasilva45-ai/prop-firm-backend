@@ -6,6 +6,7 @@ Stack: Python 3.11 · FastAPI · PostgreSQL (asyncpg) · Anthropic Claude API
 """
 
 import os
+import logging
 import asyncpg
 import anthropic
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Depends
@@ -16,6 +17,16 @@ from datetime import datetime, date
 from enum import Enum
 import json
 import re
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("propdesk")
 
 # ---------------------------------------------------------------------------
 # App & config
@@ -35,8 +46,20 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-AI_CLIENT = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-DB_URL = os.environ["DATABASE_URL"]  # postgresql+asyncpg://user:pass@host/db
+
+def _require_env(name: str) -> str:
+    """Return an environment variable or raise a clear startup error."""
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError(
+            f"Missing required environment variable: {name}. "
+            f"Set it before starting the server."
+        )
+    return value
+
+
+AI_CLIENT = anthropic.Anthropic(api_key=_require_env("ANTHROPIC_API_KEY"))
+DB_URL = _require_env("DATABASE_URL")  # postgresql+asyncpg://user:pass@host/db
 
 # ---------------------------------------------------------------------------
 # Enums & Schemas
@@ -210,7 +233,14 @@ Responda APENAS com o JSON. Sem texto extra, sem markdown, sem explicações for
 # ---------------------------------------------------------------------------
 
 async def get_db():
-    conn = await asyncpg.connect(DB_URL)
+    try:
+        conn = await asyncpg.connect(DB_URL)
+    except (asyncpg.PostgresError, OSError) as e:
+        logger.error("Failed to connect to database: %s", e)
+        raise HTTPException(
+            status_code=503,
+            detail="Database connection unavailable. Please try again later.",
+        )
     try:
         yield conn
     finally:
@@ -233,10 +263,17 @@ async def process_inbound_email(
     """
 
     # 1) Buscar trader pelo e-mail remetente
-    trader = await db.fetchrow(
-        "SELECT id, name, phase, account_size, kyc_status FROM traders WHERE email = $1",
-        str(email.sender),
-    )
+    try:
+        trader = await db.fetchrow(
+            "SELECT id, name, phase, account_size, kyc_status FROM traders WHERE email = $1",
+            str(email.sender),
+        )
+    except asyncpg.PostgresError as e:
+        logger.error("DB error looking up trader by email %s: %s", email.sender, e)
+        raise HTTPException(
+            status_code=503,
+            detail="Database error while looking up trader.",
+        )
 
     trader_context = ""
     if trader:
@@ -256,12 +293,45 @@ async def process_inbound_email(
         f"{trader_context}"
     )
 
-    ai_response = AI_CLIENT.messages.create(
-        model="claude-opus-4-5",
-        max_tokens=1500,
-        system=CLASSIFIER_SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": user_message}],
-    )
+    try:
+        ai_response = AI_CLIENT.messages.create(
+            model="claude-opus-4-5",
+            max_tokens=1500,
+            system=CLASSIFIER_SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": user_message}],
+        )
+    except anthropic.RateLimitError as e:
+        logger.warning("AI rate limit reached: %s", e)
+        raise HTTPException(
+            status_code=429,
+            detail="AI service rate limit reached. Please retry shortly.",
+        )
+    except anthropic.AuthenticationError as e:
+        logger.error("AI authentication failed: %s", e)
+        raise HTTPException(
+            status_code=503,
+            detail="AI service authentication error. Contact the administrator.",
+        )
+    except (anthropic.APIConnectionError, anthropic.APITimeoutError) as e:
+        logger.error("AI service unavailable: %s", e)
+        raise HTTPException(
+            status_code=503,
+            detail="AI service is temporarily unavailable. Please retry later.",
+        )
+    except anthropic.APIStatusError as e:
+        logger.error("AI API error (status %d): %s", e.status_code, e.message)
+        raise HTTPException(
+            status_code=502,
+            detail="AI service returned an unexpected error.",
+        )
+
+    # Parse AI response safely
+    if not ai_response.content:
+        logger.error("AI returned empty content for email %s", email.message_id)
+        raise HTTPException(
+            status_code=502,
+            detail="AI service returned an empty response. Please retry.",
+        )
 
     raw_json = ai_response.content[0].text.strip()
     # Remover possíveis backticks se o modelo os incluir
@@ -269,52 +339,89 @@ async def process_inbound_email(
 
     try:
         analysis = EmailAnalysisResult(**json.loads(raw_json))
-    except (json.JSONDecodeError, ValueError) as e:
-        raise HTTPException(status_code=422, detail=f"IA retornou JSON inválido: {e}")
+    except json.JSONDecodeError as e:
+        logger.error(
+            "AI returned invalid JSON for email %s: %s\nRaw: %s",
+            email.message_id, e, raw_json[:500],
+        )
+        raise HTTPException(
+            status_code=422,
+            detail="AI returned malformed JSON. The email will need manual processing.",
+        )
+    except ValueError as e:
+        logger.error(
+            "AI response failed schema validation for email %s: %s\nRaw: %s",
+            email.message_id, e, raw_json[:500],
+        )
+        raise HTTPException(
+            status_code=422,
+            detail=f"AI response failed validation: {e}",
+        )
 
     # 3) Persistir e-mail + análise no banco
-    email_id = await db.fetchval(
-        """
-        INSERT INTO emails (
-            message_id, sender, subject, body, received_at,
-            category, urgency, confidence_score, draft_reply,
-            requires_human_review, trader_id, ai_reasoning, status
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-        RETURNING id
-        """,
-        email.message_id,
-        str(email.sender),
-        email.subject,
-        email.body,
-        email.received_at,
-        analysis.category.value,
-        analysis.urgency.value,
-        analysis.confidence_score,
-        analysis.draft_reply,
-        analysis.requires_human_review,
-        trader["id"] if trader else None,
-        analysis.reasoning,
-        "pending_review" if analysis.requires_human_review else "auto_queued",
-    )
-
-    # 4) Criar tarefa na agenda se necessário
-    if analysis.create_task and analysis.task_description:
-        today = date.today()
-        await db.execute(
+    try:
+        email_id = await db.fetchval(
             """
-            INSERT INTO tasks (
-                title, description, priority, due_date,
-                category, trader_id, source_email_id
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7)
+            INSERT INTO emails (
+                message_id, sender, subject, body, received_at,
+                category, urgency, confidence_score, draft_reply,
+                requires_human_review, trader_id, ai_reasoning, status
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+            RETURNING id
             """,
-            analysis.task_description[:120],
-            f"Criado automaticamente a partir do e-mail #{email_id}",
-            analysis.task_priority.value if analysis.task_priority else "medium",
-            today,
+            email.message_id,
+            str(email.sender),
+            email.subject,
+            email.body,
+            email.received_at,
             analysis.category.value,
+            analysis.urgency.value,
+            analysis.confidence_score,
+            analysis.draft_reply,
+            analysis.requires_human_review,
             trader["id"] if trader else None,
-            email_id,
+            analysis.reasoning,
+            "pending_review" if analysis.requires_human_review else "auto_queued",
         )
+    except asyncpg.UniqueViolationError:
+        logger.warning("Duplicate email received: message_id=%s", email.message_id)
+        raise HTTPException(
+            status_code=409,
+            detail=f"Email with message_id '{email.message_id}' already processed.",
+        )
+    except asyncpg.PostgresError as e:
+        logger.error("DB error persisting email %s: %s", email.message_id, e)
+        raise HTTPException(
+            status_code=503,
+            detail="Database error while saving email analysis.",
+        )
+
+    # 4) Criar tarefa na agenda se necessário (non-critical — log on failure)
+    if analysis.create_task and analysis.task_description:
+        try:
+            today = date.today()
+            await db.execute(
+                """
+                INSERT INTO tasks (
+                    title, description, priority, due_date,
+                    category, trader_id, source_email_id
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7)
+                """,
+                analysis.task_description[:120],
+                f"Criado automaticamente a partir do e-mail #{email_id}",
+                analysis.task_priority.value if analysis.task_priority else "medium",
+                today,
+                analysis.category.value,
+                trader["id"] if trader else None,
+                email_id,
+            )
+        except asyncpg.PostgresError as e:
+            logger.error(
+                "Failed to create task for email #%d: %s. "
+                "Email was processed successfully but task creation failed.",
+                email_id, e,
+            )
+            # Task creation is secondary — don't fail the whole request
 
     # 5) Se confiança alta e não precisa de revisão: envio automático em background
     if not analysis.requires_human_review and analysis.confidence_score >= 0.90:
@@ -352,27 +459,41 @@ async def approve_and_send(
     db: asyncpg.Connection = Depends(get_db),
 ):
     """Gestor aprova (ou edita) o rascunho da IA e dispara o envio."""
-    row = await db.fetchrow(
-        "SELECT sender, subject, status FROM emails WHERE id = $1", email_id
-    )
+    try:
+        row = await db.fetchrow(
+            "SELECT sender, subject, status FROM emails WHERE id = $1", email_id
+        )
+    except asyncpg.PostgresError as e:
+        logger.error("DB error fetching email #%d for approval: %s", email_id, e)
+        raise HTTPException(
+            status_code=503, detail="Database error while fetching email."
+        )
+
     if not row:
         raise HTTPException(status_code=404, detail="E-mail não encontrado")
     if row["status"] in ("sent", "rejected"):
         raise HTTPException(status_code=409, detail=f"E-mail já foi {row['status']}")
 
-    await db.execute(
-        """
-        UPDATE emails
-        SET status = 'sent',
-            final_reply = $1,
-            approved_by = $2,
-            approved_at = NOW()
-        WHERE id = $3
-        """,
-        payload.final_reply,
-        payload.approved_by,
-        email_id,
-    )
+    try:
+        await db.execute(
+            """
+            UPDATE emails
+            SET status = 'sent',
+                final_reply = $1,
+                approved_by = $2,
+                approved_at = NOW()
+            WHERE id = $3
+            """,
+            payload.final_reply,
+            payload.approved_by,
+            email_id,
+        )
+    except asyncpg.PostgresError as e:
+        logger.error("DB error approving email #%d: %s", email_id, e)
+        raise HTTPException(
+            status_code=503,
+            detail="Database error while approving email. Please retry.",
+        )
 
     background_tasks.add_task(
         send_auto_reply,
@@ -394,47 +515,54 @@ async def get_daily_alerts(db: asyncpg.Connection = Depends(get_db)):
     """Retorna alertas críticos para o painel matinal do gestor."""
     today = date.today()
 
-    # Payouts solicitados hoje
-    payouts = await db.fetch(
-        """
-        SELECT t.id as trader_id, t.name, pr.amount, pr.requested_at
-        FROM payout_requests pr
-        JOIN traders t ON t.id = pr.trader_id
-        WHERE pr.requested_at::date = $1 AND pr.status = 'pending'
-        ORDER BY pr.requested_at DESC
-        """,
-        today,
-    )
+    try:
+        # Payouts solicitados hoje
+        payouts = await db.fetch(
+            """
+            SELECT t.id as trader_id, t.name, pr.amount, pr.requested_at
+            FROM payout_requests pr
+            JOIN traders t ON t.id = pr.trader_id
+            WHERE pr.requested_at::date = $1 AND pr.status = 'pending'
+            ORDER BY pr.requested_at DESC
+            """,
+            today,
+        )
 
-    # Violações de DD nas últimas 24h
-    violations = await db.fetch(
-        """
-        SELECT t.id as trader_id, t.name, t.phase, v.violation_type,
-               v.amount_breached, v.occurred_at
-        FROM dd_violations v
-        JOIN traders t ON t.id = v.trader_id
-        WHERE v.occurred_at >= NOW() - INTERVAL '24 hours'
-        ORDER BY v.occurred_at DESC
-        """,
-    )
+        # Violações de DD nas últimas 24h
+        violations = await db.fetch(
+            """
+            SELECT t.id as trader_id, t.name, t.phase, v.violation_type,
+                   v.amount_breached, v.occurred_at
+            FROM dd_violations v
+            JOIN traders t ON t.id = v.trader_id
+            WHERE v.occurred_at >= NOW() - INTERVAL '24 hours'
+            ORDER BY v.occurred_at DESC
+            """,
+        )
 
-    # Contratos expirando em 48h
-    expiring = await db.fetch(
-        """
-        SELECT t.id as trader_id, t.name, t.phase, c.expires_at,
-               c.profit_current_pct, c.profit_target_pct
-        FROM contracts c
-        JOIN traders t ON t.id = c.trader_id
-        WHERE c.expires_at BETWEEN NOW() AND NOW() + INTERVAL '48 hours'
-          AND c.status = 'active'
-        ORDER BY c.expires_at ASC
-        """,
-    )
+        # Contratos expirando em 48h
+        expiring = await db.fetch(
+            """
+            SELECT t.id as trader_id, t.name, t.phase, c.expires_at,
+                   c.profit_current_pct, c.profit_target_pct
+            FROM contracts c
+            JOIN traders t ON t.id = c.trader_id
+            WHERE c.expires_at BETWEEN NOW() AND NOW() + INTERVAL '48 hours'
+              AND c.status = 'active'
+            ORDER BY c.expires_at ASC
+            """,
+        )
 
-    # KYC pendentes de auditoria
-    kyc_pending = await db.fetch(
-        "SELECT id, name, kyc_submitted_at FROM traders WHERE kyc_status = 'pending_review'"
-    )
+        # KYC pendentes de auditoria
+        kyc_pending = await db.fetch(
+            "SELECT id, name, kyc_submitted_at FROM traders WHERE kyc_status = 'pending_review'"
+        )
+    except asyncpg.PostgresError as e:
+        logger.error("DB error fetching daily alerts: %s", e)
+        raise HTTPException(
+            status_code=503,
+            detail="Database error while loading dashboard alerts.",
+        )
 
     return {
         "date": today.isoformat(),
@@ -457,26 +585,33 @@ async def get_daily_alerts(db: asyncpg.Connection = Depends(get_db)):
 @app.get("/api/v1/tasks/week")
 async def get_weekly_tasks(db: asyncpg.Connection = Depends(get_db)):
     """Retorna tarefas da semana com ordenação por calendário de mercado."""
-    tasks = await db.fetch(
-        """
-        SELECT t.*, tr.name as trader_name, me.event_name, me.impact_level
-        FROM tasks t
-        LEFT JOIN traders tr ON tr.id = t.trader_id
-        LEFT JOIN market_events me ON me.event_date = t.due_date
-        WHERE t.due_date BETWEEN CURRENT_DATE AND CURRENT_DATE + 6
-          AND t.status != 'cancelled'
-        ORDER BY
-          CASE WHEN me.impact_level = 'high' THEN 0 ELSE 1 END,  -- payroll/fomc first
-          CASE t.priority
-            WHEN 'critical' THEN 0
-            WHEN 'high'     THEN 1
-            WHEN 'medium'   THEN 2
-            WHEN 'low'      THEN 3
-          END,
-          t.due_date,
-          t.created_at
-        """,
-    )
+    try:
+        tasks = await db.fetch(
+            """
+            SELECT t.*, tr.name as trader_name, me.event_name, me.impact_level
+            FROM tasks t
+            LEFT JOIN traders tr ON tr.id = t.trader_id
+            LEFT JOIN market_events me ON me.event_date = t.due_date
+            WHERE t.due_date BETWEEN CURRENT_DATE AND CURRENT_DATE + 6
+              AND t.status != 'cancelled'
+            ORDER BY
+              CASE WHEN me.impact_level = 'high' THEN 0 ELSE 1 END,  -- payroll/fomc first
+              CASE t.priority
+                WHEN 'critical' THEN 0
+                WHEN 'high'     THEN 1
+                WHEN 'medium'   THEN 2
+                WHEN 'low'      THEN 3
+              END,
+              t.due_date,
+              t.created_at
+            """,
+        )
+    except asyncpg.PostgresError as e:
+        logger.error("DB error fetching weekly tasks: %s", e)
+        raise HTTPException(
+            status_code=503,
+            detail="Database error while loading weekly tasks.",
+        )
     return [dict(r) for r in tasks]
 
 
@@ -487,26 +622,33 @@ async def get_weekly_tasks(db: asyncpg.Connection = Depends(get_db)):
 @app.get("/api/v1/emails/queue")
 async def get_email_queue(db: asyncpg.Connection = Depends(get_db)):
     """E-mails pendentes de aprovação humana, ordenados por urgência."""
-    rows = await db.fetch(
-        """
-        SELECT e.id, e.sender, e.subject, e.received_at,
-               e.category, e.urgency, e.confidence_score,
-               e.draft_reply, e.ai_reasoning,
-               t.name as trader_name, t.phase as trader_phase
-        FROM emails e
-        LEFT JOIN traders t ON t.id = e.trader_id
-        WHERE e.status IN ('pending_review', 'auto_queued')
-        ORDER BY
-          CASE e.urgency
-            WHEN 'critical' THEN 0
-            WHEN 'high'     THEN 1
-            WHEN 'medium'   THEN 2
-            WHEN 'low'      THEN 3
-          END,
-          e.received_at DESC
-        LIMIT 50
-        """,
-    )
+    try:
+        rows = await db.fetch(
+            """
+            SELECT e.id, e.sender, e.subject, e.received_at,
+                   e.category, e.urgency, e.confidence_score,
+                   e.draft_reply, e.ai_reasoning,
+                   t.name as trader_name, t.phase as trader_phase
+            FROM emails e
+            LEFT JOIN traders t ON t.id = e.trader_id
+            WHERE e.status IN ('pending_review', 'auto_queued')
+            ORDER BY
+              CASE e.urgency
+                WHEN 'critical' THEN 0
+                WHEN 'high'     THEN 1
+                WHEN 'medium'   THEN 2
+                WHEN 'low'      THEN 3
+              END,
+              e.received_at DESC
+            LIMIT 50
+            """,
+        )
+    except asyncpg.PostgresError as e:
+        logger.error("DB error fetching email queue: %s", e)
+        raise HTTPException(
+            status_code=503,
+            detail="Database error while loading email queue.",
+        )
     return [dict(r) for r in rows]
 
 
@@ -518,6 +660,9 @@ async def send_auto_reply(recipient: str, subject: str, body: str, email_id: int
     """
     Integração com Gmail API (OAuth2) ou SMTP.
     Em produção: usar google-auth + googleapiclient.
+
+    This runs as a background task — errors are logged rather than raised,
+    since there is no request context to return them to.
     """
     import smtplib
     from email.mime.text import MIMEText
@@ -530,7 +675,10 @@ async def send_auto_reply(recipient: str, subject: str, body: str, email_id: int
     from_addr = os.getenv("FROM_ADDRESS", smtp_user)
 
     if not smtp_user:
-        print(f"[MOCK] Enviaria e-mail para {recipient}: {subject}")
+        logger.warning(
+            "[MOCK] SMTP not configured. Would send email to %s: %s (email_id=%d)",
+            recipient, subject, email_id,
+        )
         return
 
     msg = MIMEText(body, "html", "utf-8")
@@ -538,18 +686,40 @@ async def send_auto_reply(recipient: str, subject: str, body: str, email_id: int
     msg["From"] = from_addr
     msg["To"] = recipient
 
-    with smtplib.SMTP(smtp_host, smtp_port) as server:
-        server.starttls()
-        server.login(smtp_user, smtp_pass)
-        server.send_message(msg)
+    try:
+        with smtplib.SMTP(smtp_host, smtp_port) as server:
+            server.starttls()
+            server.login(smtp_user, smtp_pass)
+            server.send_message(msg)
+    except smtplib.SMTPAuthenticationError as e:
+        logger.error(
+            "SMTP authentication failed for email #%d to %s: %s",
+            email_id, recipient, e,
+        )
+        return
+    except (smtplib.SMTPException, OSError) as e:
+        logger.error(
+            "Failed to send email #%d to %s via SMTP: %s",
+            email_id, recipient, e,
+        )
+        return
 
     # Marcar como enviado no banco
-    conn = await asyncpg.connect(DB_URL)
-    await conn.execute(
-        "UPDATE emails SET status = 'sent', sent_at = NOW() WHERE id = $1",
-        email_id,
-    )
-    await conn.close()
+    conn = None
+    try:
+        conn = await asyncpg.connect(DB_URL)
+        await conn.execute(
+            "UPDATE emails SET status = 'sent', sent_at = NOW() WHERE id = $1",
+            email_id,
+        )
+    except (asyncpg.PostgresError, OSError) as e:
+        logger.error(
+            "Email #%d was sent to %s but failed to update DB status: %s",
+            email_id, recipient, e,
+        )
+    finally:
+        if conn:
+            await conn.close()
 
 
 # ---------------------------------------------------------------------------
